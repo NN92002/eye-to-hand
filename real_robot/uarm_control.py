@@ -1,0 +1,171 @@
+"""Step-wise U-Arm UDP -> real UR ROS 2 trajectory action (no Isaac)."""
+import argparse
+import json
+import math
+import select
+import socket
+import sys
+import time
+
+JOINTS = ('shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
+          'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint')
+SIGNS = (-1, -1, -1, -1, -1, 1)
+
+
+def decode_delta(packet, limit=30.0):
+    message = json.loads(packet)
+    delta = message['delta_deg']
+    if not isinstance(delta, list) or len(delta) != 6:
+        raise ValueError('delta_deg must contain six angles')
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or
+           not math.isfinite(x) or abs(x) > limit for x in delta):
+        raise ValueError('Non-finite or excessive delta; unbounded mode is unsupported')
+    return tuple(float(x) for x in delta)
+
+
+def map_target(robot_origin, delta_origin, delta):
+    return tuple(q + s * math.radians(d - d0)
+                 for q, s, d0, d in zip(robot_origin, SIGNS, delta_origin, delta))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--execute', action='store_true', help='Enable real trajectory goals')
+    parser.add_argument('--port', type=int, default=5005)
+    parser.add_argument('--prefix', default='', help='UR driver joint-name prefix')
+    parser.add_argument('--joint-states', default='/joint_states')
+    parser.add_argument('--action', default='/scaled_joint_trajectory_controller/follow_joint_trajectory')
+    parser.add_argument('--duration', type=float, default=4.0)
+    args = parser.parse_args()
+    if not math.isfinite(args.duration) or args.duration < 4:
+        parser.error('--duration must be at least 4 seconds')
+    import rclpy
+    from rclpy.action import ActionClient
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import JointState
+    from control_msgs.action import FollowJointTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    from builtin_interfaces.msg import Duration
+    from action_msgs.msg import GoalStatus
+
+    rclpy.init()
+    node = rclpy.create_node('uarm_calibration_step_control')
+    names = [args.prefix + name for name in JOINTS]
+    state = None
+
+    def receive_state(msg):
+        nonlocal state
+        positions = dict(zip(msg.name, msg.position))
+        if all(name in positions for name in names):
+            q = tuple(positions[name] for name in names)
+            if all(math.isfinite(x) for x in q):
+                state = (time.monotonic(), q)
+
+    subscription = node.create_subscription(JointState, args.joint_states, receive_state,
+                                            qos_profile_sensor_data)
+    client = ActionClient(node, FollowJointTrajectory, args.action) if args.execute else None
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(('127.0.0.1', args.port))
+    udp.setblocking(False)
+    latest = None
+    origin = None
+    goal_future = result_future = goal_handle = None
+    print('EXECUTE enabled' if args.execute else 'PREVIEW only; no commands are published')
+    print('Start sender first. z + Enter: anchor current robot/U-Arm poses; '
+          'Enter: one move; q + Enter: cancel and exit. Gripper is not commanded.')
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.02)
+            # Drain the socket so an operator command uses the newest queued packet.
+            for _ in range(1000):
+                try:
+                    packet, _ = udp.recvfrom(8192)
+                except BlockingIOError:
+                    break
+                try:
+                    latest = (time.monotonic(), decode_delta(packet))
+                except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                    latest = None
+                    origin = None
+            now = time.monotonic()
+            if goal_future is not None and goal_future.done():
+                goal_handle = goal_future.result()
+                goal_future = None
+                if goal_handle.accepted:
+                    result_future = goal_handle.get_result_async()
+                else:
+                    print('Goal rejected; re-anchor with z before retrying.')
+                    origin = None
+                    goal_handle = None
+            if result_future is not None and result_future.done():
+                response = result_future.result()
+                ok = (response.status == GoalStatus.STATUS_SUCCEEDED and
+                      response.result.error_code == FollowJointTrajectory.Result.SUCCESSFUL)
+                print('Move complete; stop and capture with capture.py.' if ok else
+                      'Move failed: ' + response.result.error_string)
+                if not ok:
+                    origin = None
+                result_future = goal_handle = None
+            if not select.select([sys.stdin], [], [], 0)[0]:
+                continue
+            line = sys.stdin.readline()
+            if not line or line.strip() == 'q':
+                break
+            if goal_future is not None or result_future is not None:
+                print('A move is active; wait for completion or q to cancel.')
+                continue
+            if state is None or now - state[0] > 0.5 or latest is None or now - latest[0] > 0.5:
+                origin = None
+                print('Need fresh robot state and valid UDP within 0.5 s; then re-anchor with z.')
+                continue
+            if line.strip() == 'z':
+                origin = (state[1], latest[1])
+                print('Anchored to current measured robot pose; no motion.')
+                continue
+            if line.strip():
+                print('Use z, Enter, or q.')
+                continue
+            if origin is None:
+                print('Anchor with z first. Re-anchor after restarting the sender.')
+                continue
+            target = map_target(*origin, latest[1])
+            # Reject a large step instead of clipping into a different requested pose.
+            if any(abs(q - p) > math.radians(10) for q, p in zip(target, state[1])):
+                print('Rejected: more than 10 degrees from measured state. Move U-Arm in smaller steps.')
+                continue
+            print('Target radians:', [round(x, 5) for x in target])
+            if not args.execute:
+                continue
+            if not client.wait_for_server(timeout_sec=1.0):
+                print('Trajectory action unavailable.')
+                continue
+            goal = FollowJointTrajectory.Goal()
+            goal.trajectory.joint_names = names
+            point = JointTrajectoryPoint()
+            point.positions = list(target)
+            point.velocities = [0.0] * 6
+            seconds = int(args.duration)
+            point.time_from_start = Duration(sec=seconds, nanosec=int((args.duration-seconds)*1e9))
+            goal.trajectory.points = [point]
+            goal_future = client.send_goal_async(goal)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Resolve a goal request already sent before attempting cancellation.
+        if goal_future is not None:
+            rclpy.spin_until_future_complete(node, goal_future, timeout_sec=2.0)
+            if goal_future.done():
+                goal_handle = goal_future.result()
+            else:
+                print('Goal acceptance unknown; use the pendant to stop/check robot.')
+        if goal_handle is not None and goal_handle.accepted:
+            cancel = goal_handle.cancel_goal_async()
+            rclpy.spin_until_future_complete(node, cancel, timeout_sec=2.0)
+            print('Cancel requested; verify the robot has stopped on the pendant.')
+        udp.close()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
