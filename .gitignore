@@ -43,3 +43,6 @@ venv/
 # Real hardware RGB-D sessions and site-specific CAD models
 /real_robot/data/
 /real_robot/models/
+/real_robot/edge_tasks/
+/.local/
+/real_robot/config/

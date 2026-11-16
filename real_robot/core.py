@@ -1,5 +1,4 @@
 """Eye-to-hand transforms use metres: T_a_b maps b coordinates into a."""
-import cv2
 import numpy as np
 
 
@@ -16,6 +15,7 @@ def validate_transform(value):
 
 
 def solve(robot, target, method='ANDREFF'):
+    import cv2
     robot = np.asarray([validate_transform(t) for t in robot])
     target = np.asarray([validate_transform(t) for t in target])
     if len(robot) != len(target) or len(robot) < 10:
