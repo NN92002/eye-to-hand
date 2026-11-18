@@ -46,11 +46,3 @@ venv/
 /real_robot/edge_tasks/
 /.local/
 /real_robot/config/
-
-# Local geometry investigation scratch output
-/isaac_sim/lrbo_eye_to_hand/comparisons/axis_fold/
-
-# New auto-generated captures/traces stay local; committed reference data remains tracked
-/isaac_sim/lrbo_eye_to_hand/captures/*.npz
-/isaac_sim/lrbo_eye_to_hand/comparisons/edge_paths/*.json
-/isaac_sim/lrbo_eye_to_hand/comparisons/executions/*.jsonl

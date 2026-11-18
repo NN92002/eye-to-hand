@@ -106,8 +106,6 @@ except ImportError:
 # ============================================================
 
 
-import os
-
 STARTUP_STARTED_AT = time.perf_counter()
 from isaacsim import SimulationApp
 
@@ -118,10 +116,7 @@ simulation_app = SimulationApp(
     {
 
 
-        "headless": os.environ.get("ISAAC_HEADLESS", "0") == "1",
-        "multi_gpu": False,
-        "active_gpu": 0,
-        "physics_gpu": 0,
+        "headless": False,
 
 
     }
@@ -3059,60 +3054,13 @@ def import_ur5e():
     carb.log_info(f"Removed {mimic_count} mimic tags from temporary Isaac URDF.")
 
 
-    previous_resolved_matches = resolved_urdf.is_file() and resolved_urdf.read_text() == urdf_text
-    if not previous_resolved_matches:
-        resolved_urdf.write_text(urdf_text)
+    resolved_urdf.write_text(urdf_text)
 
 
     output_dir = WORKSPACE_ROOT / "isaac_sim" / "generated_ur5e_robotiq_2f140_nomimic_v19_camera_fix"
 
 
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Scene layout changes do not require re-converting the unchanged robot.
-    import hashlib
-    import json
-    import sys
-    from pxr import Usd
-    cache_module_dir = WORKSPACE_ROOT / 'isaac_sim' / 'lrbo_eye_to_hand'
-    if str(cache_module_dir) not in sys.path:
-        sys.path.insert(0, str(cache_module_dir))
-    from robot_asset_cache import robot_inputs
-    input_signature, newest_mesh_ns = robot_inputs(urdf_text)
-    newest_input_ns = max(source_urdf.stat().st_mtime_ns, newest_mesh_ns)
-    manifest_path = output_dir / 'robot_import_cache.json'
-    manifest = {}
-    try:
-        manifest = json.loads(manifest_path.read_text())
-    except (OSError, ValueError):
-        pass
-    if os.environ.get('ISAAC_FORCE_ROBOT_IMPORT', '0') != '1':
-        candidates = []
-        if manifest.get('input_signature') == input_signature:
-            candidates.append(Path(manifest['usd_path']))
-        elif previous_resolved_matches:
-            # Adopt a complete output from earlier successful imports.
-            candidates = sorted(output_dir.glob('*/ur5e_robotiq_2f140_isaac_resolved.usda'),
-                                key=lambda path: path.stat().st_mtime_ns, reverse=True)
-        for candidate in candidates:
-            if not candidate.is_file() or candidate.stat().st_mtime_ns < newest_input_ns:
-                continue
-            try:
-                cached_stage = Usd.Stage.Open(str(candidate))
-                root = cached_stage.GetDefaultPrim() if cached_stage else None
-                joint_names = {prim.GetName() for prim in cached_stage.Traverse()
-                               if prim.IsA(UsdPhysics.RevoluteJoint)} if root else set()
-                valid = root and root.IsValid() and set(UR5E_JOINT_NAMES).issubset(joint_names)
-                cached_stage = None
-                if not valid:
-                    continue
-            except Exception:
-                continue
-            manifest_path.write_text(json.dumps(dict(input_signature=input_signature,
-                                                       usd_path=str(candidate.resolve())), indent=2))
-            print(f'[startup] Reusing cached robot USD: {candidate}', flush=True)
-            return str(candidate.resolve())
-
 
 
     carb.log_info("========================================")
@@ -3211,8 +3159,6 @@ def import_ur5e():
 
 
     output_path = str(output_path)
-    manifest_path.write_text(json.dumps(dict(input_signature=input_signature,
-                                            usd_path=str(Path(output_path).resolve())), indent=2))
 
 
     carb.log_info(f"UR5e USD generated: {output_path}")
